@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Break reminder for i3/X11.
+
+Every 20 min of active use: small eye card for 20 s (look far away, blink).
+Every 50 min of active use: fullscreen 5-min break screen.
+Being idle 5+ min (away, screen locked, suspended) counts as a break and resets both timers.
+
+  breaktimer                        run (started from i3 config)
+  breaktimer --demo                 preview: eye card 5 s, then break screen 10 s
+  breaktimer --show eye|break [s]   show one screen now, optionally for s seconds
+  breaktimer --pause MIN            no reminders for MIN minutes (timers freeze); --pause 0 resumes
+  breaktimer --test                 run self-checks
+"""
+import ctypes
+import math
+import os
+import subprocess
+import sys
+import time
+
+EYE_EVERY = 20 * 60
+EYE_LEN = 20
+BREAK_EVERY = 50 * 60
+BREAK_LEN = 5 * 60
+IDLE_RESET = 5 * 60
+POLL = 5
+PAUSE_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "breaktimer-pause")
+
+BREAK_TIPS = [
+    "Stand up and walk around",
+    "Roll your shoulders, stretch your neck",
+    "Drink some water",
+    "Look out a window, far away",
+    "Close your eyes, breathe slowly",
+    "Stretch your wrists and fingers",
+]
+
+CSS = """
+window.break { background: radial-gradient(circle at 50% 38%, rgba(46,52,98,0.94), rgba(10,11,22,0.97)); }
+window.eye { background: linear-gradient(135deg, #1e2140, #12131f); border: 1px solid rgba(122,162,247,0.35); }
+label { color: #e6e9ff; font-family: Cantarell; }
+.time { font-size: 92px; font-weight: 200; }
+.time-small { font-size: 26px; font-weight: 300; }
+.kicker { font-size: 14px; letter-spacing: 6px; color: rgba(187,154,247,0.85); font-weight: 700; }
+.headline { font-size: 36px; font-weight: 300; }
+.eye-title { font-size: 22px; font-weight: 400; }
+.hint { font-size: 16px; color: rgba(220,225,255,0.55); }
+"""
+
+
+class XSSInfo(ctypes.Structure):
+    _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int), ("kind", ctypes.c_int),
+                ("til_or_since", ctypes.c_ulong), ("idle", ctypes.c_ulong), ("event_mask", ctypes.c_ulong)]
+
+
+def idle_reader():
+    x11 = ctypes.CDLL("libX11.so.6")
+    xss = ctypes.CDLL("libXss.so.1")
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(XSSInfo)
+    xss.XScreenSaverQueryInfo.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XSSInfo)]
+    dpy = x11.XOpenDisplay(None)
+    if not dpy:
+        sys.exit("breaktimer: cannot open X display")
+    root = x11.XDefaultRootWindow(dpy)
+    info = xss.XScreenSaverAllocInfo()
+
+    def idle():
+        xss.XScreenSaverQueryInfo(dpy, root, info)
+        return info.contents.idle / 1000
+    return idle
+
+
+def step(active, last_eye, idle, dt):
+    if idle >= IDLE_RESET:
+        return 0, 0, None
+    active += dt
+    if active >= BREAK_EVERY:
+        return 0, 0, "break"
+    if active - last_eye >= EYE_EVERY:
+        return active, active, "eye"
+    return active, last_eye, None
+
+
+def show(kind, length):
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    Gtk.init()
+    css = Gtk.CssProvider()
+    css.load_from_data(CSS.encode())
+    Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                              Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    big = kind == "break"
+    title = f"breaktimer-{kind}"
+    win = Gtk.Window(title=title, decorated=False)
+    win.add_css_class(kind)
+    start = time.monotonic()
+    elapsed = lambda: min(time.monotonic() - start, length)
+
+    def draw_ring(_area, cr, w, h):
+        r = min(w, h) / 2 - 8
+        cx, cy = w / 2, h / 2
+        cr.set_line_width(10 if big else 5)
+        cr.set_source_rgba(1, 1, 1, 0.08)
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.stroke()
+        frac = 1 - elapsed() / length
+        if frac > 0:
+            import cairo
+            g = cairo.LinearGradient(0, 0, w, h)
+            g.add_color_stop_rgb(0, 0.48, 0.64, 0.97)
+            g.add_color_stop_rgb(1, 0.73, 0.60, 0.97)
+            cr.set_source(g)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.arc(cx, cy, r, -math.pi / 2, -math.pi / 2 + 2 * math.pi * frac)
+            cr.stroke()
+
+    ring = Gtk.DrawingArea()
+    ring.set_draw_func(draw_ring)
+    side = 380 if big else 96
+    ring.set_size_request(side, side)
+    time_lbl = Gtk.Label(css_classes=["time" if big else "time-small"])
+    overlay = Gtk.Overlay(child=ring, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+    overlay.add_overlay(time_lbl)
+
+    if big:
+        tip = Gtk.Label(label=BREAK_TIPS[0], css_classes=["headline"])
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=28,
+                      halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        box.append(Gtk.Label(label="TIME FOR A BREAK", css_classes=["kicker"]))
+        box.append(overlay)
+        box.append(tip)
+        box.append(Gtk.Label(label="The screen will be here when you get back.", css_classes=["hint"]))
+        win.fullscreen()
+    else:
+        tip = None
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER)
+        text.append(Gtk.Label(label="EYE BREAK", css_classes=["kicker"], xalign=0))
+        text.append(Gtk.Label(label="Look at something far away", css_classes=["eye-title"], xalign=0))
+        text.append(Gtk.Label(label="Blink slowly a few times. Click to dismiss.", css_classes=["hint"], xalign=0))
+        box = Gtk.Box(spacing=24, margin_start=26, margin_end=34, margin_top=22, margin_bottom=22)
+        box.append(overlay)
+        box.append(text)
+        click = Gtk.GestureClick()
+        click.connect("pressed", lambda *_: loop.quit())
+        win.add_controller(click)
+    win.set_child(box)
+
+    loop = GLib.MainLoop()
+    win.connect("close-request", lambda *_: loop.quit() or False)
+    win.set_opacity(0)
+
+    def tick():
+        e = elapsed()
+        left = math.ceil(length - e)
+        time_lbl.set_label(f"{left // 60}:{left % 60:02d}" if big else str(left))
+        if tip:
+            tip.set_label(BREAK_TIPS[int(e // 30) % len(BREAK_TIPS)])
+        fade = min(e / 0.6, (length - e) / 0.6, 1)
+        win.set_opacity(max(fade, 0))
+        ring.queue_draw()
+        if e >= length:
+            loop.quit()
+            return False
+        return True
+
+    win.present()
+    if not big:
+        GLib.timeout_add(150, lambda: subprocess.run(
+            ["i3-msg", f'[title="^{title}$"] floating enable, sticky enable, border none, move position center'],
+            stdout=subprocess.DEVNULL) and False)
+    tick()
+    GLib.timeout_add(33, tick)
+    loop.run()
+    win.destroy()
+
+
+def paused():
+    try:
+        with open(PAUSE_FILE) as f:
+            return float(f.read()) > time.time()
+    except (OSError, ValueError):
+        return False
+
+
+def pause(minutes):
+    until = time.time() + minutes * 60
+    with open(PAUSE_FILE, "w") as f:
+        f.write(str(until))
+    msg = f"Paused until {time.strftime('%H:%M', time.localtime(until))}" if minutes > 0 else "Resumed"
+    subprocess.run(["notify-send", "Break timer", msg])
+    print(msg)
+
+
+def popup(kind, length=None):
+    subprocess.run([sys.executable, os.path.abspath(__file__), "--show", kind] + ([str(length)] if length else []))
+
+
+def test():
+    a, e, act = 0, 0, None
+    acts = []
+    for _ in range(BREAK_EVERY // POLL):
+        a, e, act = step(a, e, 0, POLL)
+        acts.append(act)
+    assert acts.count("eye") == 2 and acts[-1] == "break" and a == 0, acts
+    a, e, _ = step(EYE_EVERY - POLL, 0, IDLE_RESET, POLL)
+    assert (a, e) == (0, 0)
+    assert step(EYE_EVERY - POLL, 0, 60, POLL)[2] == "eye"
+    print("ok")
+
+
+def main():
+    if "--test" in sys.argv:
+        return test()
+    if "--pause" in sys.argv:
+        args = sys.argv[sys.argv.index("--pause") + 1:]
+        if not args or not args[0].isdigit():
+            sys.exit("usage: breaktimer --pause MINUTES   (0 resumes)")
+        return pause(int(args[0]))
+    if "--demo" in sys.argv:
+        show("eye", 5)
+        return popup("break", 10)
+    if "--show" in sys.argv:
+        args = sys.argv[sys.argv.index("--show") + 1:]
+        kind = args[0] if args else "break"
+        default = BREAK_LEN if kind == "break" else EYE_LEN
+        return show(kind, int(args[1]) if len(args) > 1 else default)
+    if len(sys.argv) > 1:
+        sys.exit(__doc__)
+    idle = idle_reader()
+    active = last_eye = 0
+    while True:
+        time.sleep(POLL)
+        if paused():
+            continue
+        active, last_eye, action = step(active, last_eye, idle(), POLL)
+        if action:
+            popup(action)
+
+
+if __name__ == "__main__":
+    main()
